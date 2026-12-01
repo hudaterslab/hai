@@ -2049,8 +2049,9 @@ class CrossingDetector(BaseEventDetector):
 
         self.candidate_ttl_sec = config.get("candidate_ttl_sec", 30.0)
 
-        # 가로선 판정용 최근 발 위치 기록 (tid -> deque[(time, foot_pt)])
+        # 가로선 판정용 최근 발과 허리 위치 기록 (tid -> deque[(time, point)])
         self.foot_history = {}
+        self.top_history = {}
         self.foot_lookback_sec = config.get("foot_lookback_sec", 3.0)
 
     def _is_intersect(self, p1, p2, p3, p4):
@@ -2177,19 +2178,23 @@ class CrossingDetector(BaseEventDetector):
             # 점프 방어로 건너뛰는 프레임도 기록 (저 FPS에서 앞발이 허리보다 먼저 넘어가는 경우 대비)
             self.foot_history.setdefault(p_tid, deque(maxlen=64)).append((current_time, self._get_dynamic_anchor(curr_box, 'FOOT')))
 
+            prev_box = self.prev.get(p_tid)
+            if prev_box is not None:
+                # 점프 방어는 BBox 중심점을 기준으로 튀는지 검사
+                prev_cx, prev_cy = (prev_box[0]+prev_box[2])/2, (prev_box[1]+prev_box[3])/2
+                curr_cx, curr_cy = (curr_box[0]+curr_box[2])/2, (curr_box[1]+curr_box[3])/2
+                jump_dist = get_distance((prev_cx, prev_cy), (curr_cx, curr_cy))
+
+                if jump_dist > person_height * 0.2:
+                    self.prev[p_tid] = curr_box
+                    continue
+
+            # 허리는 첫 박스와 점프 검사를 통과한 박스만 이력에 기록
+            top_pos = self._get_dynamic_anchor(curr_box, 'TOP')
+            self.top_history.setdefault(p_tid, deque(maxlen=64)).append((current_time, top_pos))
+
             # 이전 박스가 없으면 등록 후 스킵
-            if p_tid not in self.prev:
-                self.prev[p_tid] = curr_box
-                continue
-                
-            prev_box = self.prev[p_tid]
-            
-            # 점프 방어는 BBox 중심점을 기준으로 튀는지 검사
-            prev_cx, prev_cy = (prev_box[0]+prev_box[2])/2, (prev_box[1]+prev_box[3])/2
-            curr_cx, curr_cy = (curr_box[0]+curr_box[2])/2, (curr_box[1]+curr_box[3])/2
-            jump_dist = get_distance((prev_cx, prev_cy), (curr_cx, curr_cy))
-            
-            if jump_dist > person_height * 0.2:
+            if prev_box is None:
                 self.prev[p_tid] = curr_box
                 continue
 
@@ -2209,20 +2214,26 @@ class CrossingDetector(BaseEventDetector):
 
                     cross_angle = self._get_angle_between_lines((p1, p2), trajectory)
                     if cross_angle >= self.min_crossing_angle:
+                        entry_side = ccw(p1, p2, trajectory[0])
                         self.candidates[p_tid] = {
                             'person_height': person_height,
                             'timestamp_time': current_time,
                             'line': (p1, p2),
                             'anchor_type': atype, # [핵심] 판정 시 사용할 앵커 타입 함께 보관
-                            'entry_side': ccw(p1, p2, trajectory[0]),
+                            'entry_side': entry_side,
                             'cross_angle': cross_angle,
                             'candidate_trajectory': [trajectory[0], trajectory[1]],
                             # 발이 먼저 넘어도 거리 판정은 허리 기준이므로 허리 위치를 저장
                             'crossed_pos': self._get_dynamic_anchor(curr_box, atype),
                             # 최근 foot_lookback_sec 안에 발이 진입 쪽에 보였는지 (원근상 허리만 선을 넘는 앞쪽 사람 제외)
                             'foot_seen_entry': any(
-                                ccw(p1, p2, pt) == ccw(p1, p2, trajectory[0])
+                                ccw(p1, p2, pt) == entry_side
                                 for t, pt in self.foot_history.get(p_tid, ())
+                                if current_time - t <= self.foot_lookback_sec
+                            ),
+                            'top_seen_entry': atype == 'TOP' and any(
+                                ccw(p1, p2, pt) == entry_side
+                                for t, pt in self.top_history.get(p_tid, ())
                                 if current_time - t <= self.foot_lookback_sec
                             ),
                             'bbox': tuple(curr_box),
@@ -2247,6 +2258,9 @@ class CrossingDetector(BaseEventDetector):
                 foot_side = ccw(p1, p2, foot_pos)
                 cand['foot_seen_entry'] = cand['foot_seen_entry'] or foot_side == cand['entry_side']
                 foot_ok = atype != 'TOP' or (cand['foot_seen_entry'] and foot_side != 0 and foot_side != cand['entry_side'])
+                if atype == 'TOP':
+                    cand['top_seen_entry'] = cand['top_seen_entry'] or curr_side == cand['entry_side']
+                top_ok = atype != 'TOP' or cand['top_seen_entry']
 
                 if cand['entry_side'] != 0 and curr_side != 0 and cand['entry_side'] != curr_side:
                     perp_dist = self._get_perpendicular_distance(p1, p2, curr_pos)
@@ -2259,7 +2273,7 @@ class CrossingDetector(BaseEventDetector):
                     tilt_factor = 1.0 + (math.sin(math.radians(line_tilt_angle)) * 0.5)
                     dynamic_threshold = cand['person_height'] * self.distance_ratio * tilt_factor
 
-                    if perp_dist >= dynamic_threshold and post_cross_dist >= (dynamic_threshold * 0.6) and foot_ok:
+                    if perp_dist >= dynamic_threshold and post_cross_dist >= (dynamic_threshold * 0.6) and foot_ok and top_ok:
                         triggered.append({
                             'tid': p_tid,
                             'bbox': cand['bbox'],
@@ -2281,6 +2295,7 @@ class CrossingDetector(BaseEventDetector):
                                 'foot_pos': int_point(foot_pos),
                                 'foot_side': int(foot_side),
                                 'foot_seen_entry': bool(cand['foot_seen_entry']),
+                                'top_seen_entry': bool(cand['top_seen_entry']),
                                 'perp_dist': round(float(perp_dist), 3),
                                 'post_cross_dist': round(float(post_cross_dist), 3),
                             }
@@ -2298,6 +2313,8 @@ class CrossingDetector(BaseEventDetector):
                 if tid in self.candidates: del self.candidates[tid]
         for tid in [t for t in self.foot_history if t not in curr_ids]:
             del self.foot_history[tid]
+        for tid in [t for t in self.top_history if t not in curr_ids]:
+            del self.top_history[tid]
 
         return triggered
 
